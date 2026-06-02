@@ -218,3 +218,111 @@ lib/
 - Add admin dashboard for agent configuration
 - Implement conversation analytics
 
+## Authentication & Access Control
+
+### Architecture
+- **Provider**: NextAuth.js v5 (beta) with magic-link email via **Resend**
+- **Strategy**: Database sessions (SQLite via Prisma v7 + `@prisma/adapter-better-sqlite3`)
+- **Access control**: Allowlist-based — only emails in `lib/auth/allowlist.ts` may sign in
+- **Session lifetime**: 8 hours absolute, refreshed every 2 hours
+- **Auth files**:
+  - `auth.ts` — NextAuth config (root level)
+  - `middleware.ts` — route protection (root level)
+  - `app/api/auth/[...nextauth]/route.ts` — NextAuth API handler
+  - `app/login/page.tsx` — magic-link sign-in form
+  - `app/login/check-email/page.tsx` — post-send confirmation page
+
+### User Role Hierarchy
+```
+HR_ADMIN  (rank 3)  — full access, can approve/reject drafts
+HR_USER   (rank 2)  — standard HR operations
+HR_VIEWER (rank 1)  — read-only access
+```
+
+### How to Add a New HR User
+1. Edit `lib/auth/allowlist.ts` and add the user's email, role, and name to `ALLOWLIST`
+2. Run `npx prisma db seed` to upsert the user into the database
+3. The user can now sign in via magic link
+
+### Protecting Server Components / Actions
+All server components and server actions **must** call `getCurrentUser()` first:
+```typescript
+import { getCurrentUser } from "@/lib/auth/get-current-user";
+
+export default async function SomePage() {
+  const user = await getCurrentUser(); // redirects to /login if unauthenticated
+  // ... rest of page
+}
+```
+
+To require a minimum role:
+```typescript
+import { requireRole } from "@/lib/auth/get-current-user";
+
+const user = await requireRole("HR_ADMIN"); // redirects to / if insufficient role
+```
+
+## Audit Logging
+
+All significant user actions must be logged. Use `logAudit()` from `lib/audit.ts`:
+
+```typescript
+import { logAudit, AUDIT_ACTIONS } from "@/lib/audit";
+
+await logAudit({
+  userId: user.id,
+  userEmail: user.email,
+  action: AUDIT_ACTIONS.EMPLOYEE_VIEW,
+  resourceType: "employee",
+  resourceId: employeeId,
+  // optional: request (for IP/UA extraction), metadata (non-PII context)
+});
+```
+
+### Audit Rules
+- **Never log PII in `metadata`** — use IDs (e.g., `resourceId`) not names, SSNs, or salary figures
+- Use `resourceType` + `resourceId` to identify the record acted upon (IDs in URLs, not names)
+- Mask sensitive fields by default in list views; log `EMPLOYEE_SENSITIVE_REVEAL` when unmasked
+- All available action constants are in `AUDIT_ACTIONS` in `lib/audit.ts`
+
+## Prisma v7 Notes
+
+Prisma v7 uses the "client" engine and requires a driver adapter. This project uses `@prisma/adapter-better-sqlite3`:
+- The `DATABASE_URL` env var (`file:./dev.db`) is read by `prisma.config.ts` for migrations
+- `lib/prisma.ts` instantiates `PrismaBetterSqlite3({ url: DATABASE_URL })` and passes it as `adapter` to `PrismaClient`
+- The schema's `datasource db` block does NOT include `url` (it is set in `prisma.config.ts` only)
+- To run migrations: `npx prisma migrate dev --name <description>`
+- To re-seed: `npx prisma db seed`
+
+## Auth Split-Config Pattern
+
+Auth.js v5 middleware runs on the **Edge runtime**, which cannot load Node.js modules (`fs`, `net`, etc.) or Prisma. The project uses the official split-config pattern to solve this:
+
+| File | Runtime | Purpose |
+|---|---|---|
+| `auth.config.ts` | Edge-safe | Provider declarations, pages config, allowlist `signIn` callback — **no DB, no Prisma** |
+| `auth.ts` | Node.js | Spreads `authConfig`, adds `PrismaAdapter`, `session` callback, audit `events` |
+| `middleware.ts` | Edge | Calls `NextAuth(authConfig)` — uses edge-safe config only |
+
+**Rule:** `middleware.ts` must ONLY import from `auth.config.ts`, never from `auth.ts`. Any callback or event that touches the database belongs in `auth.ts` only.
+
+### Middleware implementation note
+
+The middleware uses a **direct cookie check** (not the Auth.js `auth()` wrapper) to avoid Edge runtime issues with the Resend provider and Prisma. It checks for `authjs.session-token` or `__Secure-authjs.session-token`. Cookie presence is sufficient for middleware — full session validity is enforced by `getCurrentUser()` in each page.
+
+### Defense-in-depth rule
+
+**Every protected page MUST call `getCurrentUser()` as its first line.** Middleware is the first door; `getCurrentUser()` is the second. If middleware ever fails (matcher misconfiguration, Next.js version change, etc.), the page-level check still prevents data exposure.
+
+```ts
+// Required at the top of every server component page
+import { getCurrentUser } from '@/lib/auth/get-current-user';
+
+export default async function SomePage() {
+  await getCurrentUser(); // redirects to /login if not authenticated
+  // ... rest of page
+}
+```
+
+Client component pages (e.g. those with file upload) must be split: a server component wrapper calls `getCurrentUser()`, then renders the client component as a child.
+
